@@ -1,6 +1,6 @@
-# Mandelbrot p5.js Artwork Starter
+# shared-infinity
 
-Minimal project scaffold for generative artwork built with p5.js.
+Mandelbrot p5.js artwork starter — minimal project scaffold for generative artwork built with p5.js.
 
 ## Structure
 
