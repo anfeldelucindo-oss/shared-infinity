@@ -1,13 +1,20 @@
-// --- Mandelbrot global-time cinematic zoom (original center, safer envelope) ---
-const DEBUG_YEARS = 100;
+// --- Mandelbrot global-time zoom: debug path = wheel time + cursor-centered zoom; normal = boundary aim. ---
+const DEBUG_YEARS = 1000;
 const DEBUG_RANGE_SECONDS = DEBUG_YEARS * 365 * 24 * 60 * 60;
 
+const LS_KEY_RECORDED_DESTINATION = "shared-infinity-recorded-destination-v1";
+
 let debugMode = false;
-let debugTimeSlider;
 let debugStartElapsedSeconds = 0;
+/** Simulated extra seconds in debug (0 … DEBUG_RANGE_SECONDS), driven by mouse wheel. */
+let debugScrollOffsetSeconds = 0;
 let adaptiveMinSpan = MIN_SPAN;
-let dynamicCenter = { re: CENTER.re, im: CENTER.im };
 let lastEscapeRatio = 0;
+let viewCenter = { re: CENTER.re, im: CENTER.im };
+/** Previous frame span — drives zoom-step-scaled boundary aim. */
+let prevSpan = NaN;
+/** Last payload written when debug scrub reaches the end (for overlay + localStorage). */
+let recordedDestinationSnapshot = null;
 
 function setup() {
   pixelDensity(1);
@@ -17,10 +24,7 @@ function setup() {
   createCanvas(side, side);
   noSmooth();
 
-  debugTimeSlider = createSlider(0, DEBUG_RANGE_SECONDS, 0, 1);
-  debugTimeSlider.style("width", "min(720px, calc(100vw - 32px))");
-  debugTimeSlider.hide();
-  positionDebugSlider();
+  recordedDestinationSnapshot = loadRecordedDestinationFromStorage();
 }
 
 function draw() {
@@ -34,10 +38,19 @@ function draw() {
   const rawSpan = INITIAL_SPAN * Math.exp(-ZOOM_RATE_PER_DAY * elapsedDays);
   const span = Math.max(rawSpan, adaptiveMinSpan);
 
-  const minRe = dynamicCenter.re - span * 0.5;
-  const maxRe = dynamicCenter.re + span * 0.5;
-  const minIm = dynamicCenter.im - span * 0.5;
-  const maxIm = dynamicCenter.im + span * 0.5;
+  if (
+    debugMode &&
+    Number.isFinite(prevSpan) &&
+    prevSpan > 0 &&
+    Math.abs(span - prevSpan) > prevSpan * 1e-15
+  ) {
+    recenterViewForSpanChange(prevSpan, span);
+  }
+
+  const minRe = viewCenter.re - span * 0.5;
+  const maxRe = viewCenter.re + span * 0.5;
+  const minIm = viewCenter.im - span * 0.5;
+  const maxIm = viewCenter.im + span * 0.5;
 
   // Conservative iteration ramp for stability/perf.
   const maxIter = Math.floor(140 + Math.log2(INITIAL_SPAN / span) * 11);
@@ -58,10 +71,11 @@ function draw() {
   let luminanceSum = 0;
   let sampleCount = 0;
   let escapedCount = 0;
-  let leftEscaped = 0;
-  let rightEscaped = 0;
-  let topEscaped = 0;
-  let bottomEscaped = 0;
+  let boundarySumRe = 0;
+  let boundarySumIm = 0;
+  let boundarySumW = 0;
+
+  const aimEnabled = BOUNDARY_AIM.enabled && !debugMode;
 
   for (let y = 0; y < height; y++) {
     const cIm = map(y, 0, height, maxIm, minIm);
@@ -88,10 +102,16 @@ function draw() {
 
       if (iter < maxIter) {
         escapedCount++;
-        if (x < cx) leftEscaped++;
-        else rightEscaped++;
-        if (y < cy) topEscaped++;
-        else bottomEscaped++;
+        if (aimEnabled) {
+          const tIter = iter / maxIter;
+          const w =
+            tIter > 0
+              ? Math.pow(tIter, BOUNDARY_AIM.boundaryWeightPower)
+              : 0;
+          boundarySumRe += cRe * w;
+          boundarySumIm += cIm * w;
+          boundarySumW += w;
+        }
         const mag = Math.sqrt(zRe * zRe + zIm * zIm);
         const smooth = iter + 1 - Math.log2(Math.log2(Math.max(mag, 2.0)));
         const t = smooth / maxIter;
@@ -152,14 +172,35 @@ function draw() {
     const escapeRatio = escapedCount / sampleCount;
     lastEscapeRatio = escapeRatio;
     updateAdaptiveZoom(escapeRatio, span);
-    updateAdaptiveCenter(
-      escapeRatio,
-      span,
-      leftEscaped,
-      rightEscaped,
-      topEscaped,
-      bottomEscaped
-    );
+
+    let zoomStepScale = 0;
+    if (Number.isFinite(prevSpan) && prevSpan > 0) {
+      const rel = (prevSpan - span) / prevSpan;
+      zoomStepScale =
+        rel > 0 ? rel : BOUNDARY_AIM.zoomOutStepScale * Math.min(1, Math.abs(rel));
+    }
+
+    if (aimEnabled && Number.isFinite(prevSpan) && zoomStepScale > 0) {
+      const target = deterministicBoundaryTarget(
+        span,
+        maxIter,
+        boundarySumRe,
+        boundarySumIm,
+        boundarySumW
+      );
+      if (target) {
+        applyBoundaryAim(span, zoomStepScale, target.re, target.im);
+      }
+    }
+  }
+
+  prevSpan = span;
+
+  if (debugMode && sampleCount > 0) {
+    const off = debugScrollOffsetSeconds;
+    if (off >= DEBUG_RANGE_SECONDS - 1) {
+      persistRecordedDestination(viewCenter.re, viewCenter.im, span, off);
+    }
   }
 
   if (CINEMATIC_MODE && sampleCount > 0) {
@@ -185,6 +226,173 @@ function draw() {
   }
 }
 
+/** Escape iteration count for c; returns maxIter if bounded. */
+function mandelEscapeIter(cRe, cIm, maxIter) {
+  let zRe = 0;
+  let zIm = 0;
+  let iter = 0;
+  while (iter < maxIter) {
+    const zRe2 = zRe * zRe;
+    const zIm2 = zIm * zIm;
+    if (zRe2 + zIm2 > 4) return iter;
+    zIm = 2 * zRe * zIm + cIm;
+    zRe = zRe2 - zIm2 + cRe;
+    iter++;
+  }
+  return maxIter;
+}
+
+/**
+ * Deterministic angle in [0, 2π) from (viewCenter, span) — no wall clock.
+ */
+function deterministicProbeAngle(viewCenter, span) {
+  const s =
+    Math.sin(
+      viewCenter.re * 912.071 +
+        viewCenter.im * 418.263 +
+        (span > 0 ? INITIAL_SPAN / span : 0) * 0.017
+    ) * 43758.5453123;
+  return TWO_PI * (s - Math.floor(s));
+}
+
+/**
+ * When the image is nearly all interior, pick the escaped sample closest to the
+ * boundary (highest iter) along a fixed family of rays — still deterministic.
+ */
+function fallbackBoundaryFromProbes(viewCenter, span, maxIter) {
+  const base = deterministicProbeAngle(viewCenter, span);
+  let bestRe = NaN;
+  let bestIm = NaN;
+  let bestIter = -1;
+  const fracs = BOUNDARY_AIM.fallbackRadiusFractions;
+  for (let k = 0; k < 8; k++) {
+    const ang = base + (k * TWO_PI) / 8;
+    const ca = Math.cos(ang);
+    const sa = Math.sin(ang);
+    for (let fi = 0; fi < fracs.length; fi++) {
+      const r = span * fracs[fi];
+      const cRe = viewCenter.re + r * ca;
+      const cIm = viewCenter.im + r * sa;
+      const it = mandelEscapeIter(cRe, cIm, maxIter);
+      if (it < maxIter && it > bestIter) {
+        bestIter = it;
+        bestRe = cRe;
+        bestIm = cIm;
+      }
+    }
+  }
+  if (bestIter < 0) return null;
+  return { re: bestRe, im: bestIm };
+}
+
+function deterministicBoundaryTarget(
+  span,
+  maxIter,
+  boundarySumRe,
+  boundarySumIm,
+  boundarySumW
+) {
+  if (boundarySumW >= BOUNDARY_AIM.minBoundaryWeightSum) {
+    return {
+      re: boundarySumRe / boundarySumW,
+      im: boundarySumIm / boundarySumW,
+    };
+  }
+  return fallbackBoundaryFromProbes(viewCenter, span, maxIter);
+}
+
+function clampViewCenterDrift(span) {
+  const maxD = BOUNDARY_AIM.maxDriftSpanMultiple * span;
+  let dx = viewCenter.re - CENTER.re;
+  let dy = viewCenter.im - CENTER.im;
+  const d = Math.hypot(dx, dy);
+  if (d > maxD && d > 0) {
+    const s = maxD / d;
+    dx *= s;
+    dy *= s;
+    viewCenter.re = CENTER.re + dx;
+    viewCenter.im = CENTER.im + dy;
+  }
+}
+
+function applyBoundaryAim(span, zoomStepScale, targetRe, targetIm) {
+  if (zoomStepScale <= 0) return;
+  const vx = targetRe - viewCenter.re;
+  const vy = targetIm - viewCenter.im;
+  const dist = Math.hypot(vx, vy);
+  if (dist < span * 1e-10) return;
+
+  const rawStep = BOUNDARY_AIM.stepFactor * zoomStepScale * dist;
+  const step = Math.min(BOUNDARY_AIM.maxStepFactor * span, rawStep);
+  const ux = vx / dist;
+  const uy = vy / dist;
+  viewCenter.re += ux * step;
+  viewCenter.im += uy * step;
+  clampViewCenterDrift(span);
+}
+
+/**
+ * Keep the complex point under the mouse fixed when span changes (zoom follows cursor).
+ */
+function recenterViewForSpanChange(spanOld, spanNew) {
+  const w = Math.max(width, 1);
+  const h = Math.max(height, 1);
+  const mx = constrain(mouseX, 0, w - 1);
+  const my = constrain(mouseY, 0, h - 1);
+
+  const minRe0 = viewCenter.re - spanOld * 0.5;
+  const maxRe0 = viewCenter.re + spanOld * 0.5;
+  const minIm0 = viewCenter.im - spanOld * 0.5;
+  const maxIm0 = viewCenter.im + spanOld * 0.5;
+  const cRe = map(mx, 0, w, minRe0, maxRe0);
+  const cIm = map(my, 0, h, maxIm0, minIm0);
+
+  viewCenter.re = cRe + spanNew * 0.5 - (mx / w) * spanNew;
+  viewCenter.im = cIm - spanNew * 0.5 + (my / h) * spanNew;
+}
+
+function loadRecordedDestinationFromStorage() {
+  try {
+    const raw = localStorage.getItem(LS_KEY_RECORDED_DESTINATION);
+    if (!raw) return null;
+    const o = JSON.parse(raw);
+    if (
+      typeof o.re === "number" &&
+      Number.isFinite(o.re) &&
+      typeof o.im === "number" &&
+      Number.isFinite(o.im) &&
+      typeof o.span === "number" &&
+      Number.isFinite(o.span)
+    ) {
+      return o;
+    }
+  } catch (e) {
+    /* ignore */
+  }
+  return null;
+}
+
+function persistRecordedDestination(re, im, span, debugOffsetSec) {
+  const payload = {
+    re,
+    im,
+    span,
+    debugOffsetSec,
+    debugYears: DEBUG_YEARS,
+    recordedAt: new Date().toISOString(),
+  };
+  try {
+    localStorage.setItem(LS_KEY_RECORDED_DESTINATION, JSON.stringify(payload));
+    recordedDestinationSnapshot = payload;
+  } catch (e) {
+    recordedDestinationSnapshot = payload;
+  }
+  console.log(
+    "[shared-infinity] recorded destination → paste into RECORDED_DESTINATION in config.js:",
+    { re, im, span }
+  );
+}
+
 function hashNoise(x, y, t) {
   const n = Math.sin(x * 127.1 + y * 311.7 + t * 74.7) * 43758.5453;
   return n - Math.floor(n);
@@ -193,7 +401,24 @@ function hashNoise(x, y, t) {
 function windowResized() {
   const side = Math.min(windowWidth, windowHeight);
   resizeCanvas(side, side);
-  positionDebugSlider();
+}
+
+function mouseWheel(event) {
+  if (!debugMode) return;
+  if (mouseX < 0 || mouseX > width || mouseY < 0 || mouseY > height) return;
+
+  const delta =
+    typeof event.deltaY === "number"
+      ? event.deltaY
+      : (event.delta || 0);
+  // Scroll down (positive deltaY) → forward in simulated time → zoom in.
+  const next = constrain(
+    debugScrollOffsetSeconds + delta * DEBUG_SCROLL_TIME_SENSITIVITY_SEC,
+    0,
+    DEBUG_RANGE_SECONDS
+  );
+  debugScrollOffsetSeconds = next;
+  return false;
 }
 
 function keyPressed() {
@@ -201,18 +426,22 @@ function keyPressed() {
     debugMode = !debugMode;
     if (debugMode) {
       debugStartElapsedSeconds = Math.max(0, (Date.now() - GLOBAL_EPOCH_MS) / 1000);
-      debugTimeSlider.value(0);
-      debugTimeSlider.show();
-      positionDebugSlider();
-    } else {
-      debugTimeSlider.hide();
+      debugScrollOffsetSeconds = 0;
+      prevSpan = NaN;
+      viewCenter.re = CENTER.re;
+      viewCenter.im = CENTER.im;
     }
+  } else if (debugMode && (key === "r" || key === "R")) {
+    const es = getElapsedSeconds();
+    const rawSpan = INITIAL_SPAN * Math.exp(-(ZOOM_RATE_PER_DAY * es) / 86400);
+    const s = Math.max(rawSpan, adaptiveMinSpan);
+    persistRecordedDestination(viewCenter.re, viewCenter.im, s, debugScrollOffsetSeconds);
   }
 }
 
 function getElapsedSeconds() {
   if (debugMode) {
-    return debugStartElapsedSeconds + Number(debugTimeSlider.value());
+    return debugStartElapsedSeconds + debugScrollOffsetSeconds;
   }
   return Math.max(0, (Date.now() - GLOBAL_EPOCH_MS) / 1000);
 }
@@ -238,59 +467,35 @@ function updateAdaptiveZoom(escapeRatio, currentSpan) {
   }
 }
 
-function updateAdaptiveCenter(
-  escapeRatio,
-  span,
-  leftEscaped,
-  rightEscaped,
-  topEscaped,
-  bottomEscaped
-) {
-  if (!AUTO_CENTER_EDGE.enabled) return;
-
-  const leftRightTotal = Math.max(1, leftEscaped + rightEscaped);
-  const topBottomTotal = Math.max(1, topEscaped + bottomEscaped);
-  const gradX = (rightEscaped - leftEscaped) / leftRightTotal;
-  const gradY = (bottomEscaped - topEscaped) / topBottomTotal;
-
-  const ratioError = AUTO_CENTER_EDGE.targetEscapeRatio - escapeRatio;
-  if (Math.abs(ratioError) < AUTO_CENTER_EDGE.deadZone) return;
-
-  const travel = Math.min(
-    AUTO_CENTER_EDGE.maxStepFactor,
-    Math.abs(ratioError) * AUTO_CENTER_EDGE.driftStrength
-  );
-
-  // Move toward more escaped/color area when too dark, opposite when too bright.
-  const dir = Math.sign(ratioError);
-  dynamicCenter.re += span * gradX * dir * travel;
-  // Positive screen Y points down, while positive imaginary axis points up.
-  dynamicCenter.im -= span * gradY * dir * travel;
-}
-
-function positionDebugSlider() {
-  if (!debugTimeSlider) return;
-  const sliderWidth = Math.min(720, Math.max(280, windowWidth - 32));
-  const x = Math.max(16, (windowWidth - sliderWidth) * 0.5);
-  const y = windowHeight - 34;
-  debugTimeSlider.style("width", `${sliderWidth}px`);
-  debugTimeSlider.position(x, y);
-}
-
 function drawDebugOverlay(elapsedSeconds, span) {
   noStroke();
   fill(8, 12, 24, 180);
-  rect(10, 10, 430, 114, 8);
+  rect(10, 10, 540, 218, 8);
 
   fill(235);
   textSize(14);
-  text(`DEBUG: ON (press D to toggle)`, 20, 31);
+  text(`DEBUG: ON (D off) — wheel on canvas = time; zoom pivots under cursor`, 20, 31);
   text(
-    `Debug offset day: ${(Number(debugTimeSlider.value()) / 86400).toFixed(2)} / ${DEBUG_YEARS * 365}`,
+    `Sim offset: ${(debugScrollOffsetSeconds / 86400).toFixed(1)} d / ${DEBUG_YEARS * 365} d max`,
     20,
     50
   );
-  text(`Zoom X: ${dynamicCenter.re.toFixed(12)}`, 20, 69);
-  text(`Zoom Y: ${dynamicCenter.im.toFixed(12)} | Span: ${span.toExponential(3)}`, 20, 88);
+  text(`View re: ${viewCenter.re.toFixed(12)}`, 20, 69);
+  text(`View im: ${viewCenter.im.toFixed(12)} | Span: ${span.toExponential(3)}`, 20, 88);
   text(`Escape ratio: ${lastEscapeRatio.toFixed(3)}`, 20, 107);
+
+  textSize(12);
+  fill(200, 220, 255);
+  text("R = record now | at max sim time, auto-saves to localStorage", 20, 128);
+  text("Paste into RECORDED_DESTINATION in config.js:", 20, 146);
+  const rec = recordedDestinationSnapshot;
+  if (rec) {
+    fill(180, 255, 200);
+    text(`re: ${rec.re},`, 20, 164);
+    text(`im: ${rec.im},`, 20, 180);
+    text(`span: ${rec.span}`, 20, 196);
+  } else {
+    fill(160, 170, 190);
+    text("(no snapshot yet)", 20, 164);
+  }
 }
