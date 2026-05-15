@@ -7,6 +7,36 @@
     <link rel="stylesheet" href="./styles/main.css" />
   </head>
   <body>
+    <div id="debug-overlay" class="debug-overlay hidden" aria-hidden="true">
+      <div class="debug-card">
+        <p class="debug-title">Debug <kbd>D</kbd> to close</p>
+        <p class="debug-help">
+          <strong>re</strong> / <strong>im</strong> are the real and imaginary parts of the view center
+          <code>c = re + i·im</code> in the complex plane. <strong>span</strong> is the width (and height) of
+          the square view in that plane—larger values show more area; smaller values zoom deeper.
+        </p>
+        <p class="debug-help debug-help-tight">
+          <strong>Escape ratio</strong> is the fraction of pixels whose iteration escapes the bailout radius. It
+          is useful for tuning auto-zoom and boundary aim; you do not put it in <code>config.js</code>. For
+          <code>RECORDED_DESTINATION</code>, use <strong>re</strong>, <strong>im</strong>, and
+          <strong>span</strong> together so the same framing can be reproduced.
+        </p>
+        <p id="debug-status" class="debug-status"></p>
+        <label class="debug-label" for="debug-overlay-snippet"
+          >Copy into <code>RECORDED_DESTINATION</code> — live values (selectable)</label
+        >
+        <textarea
+          id="debug-overlay-snippet"
+          readonly
+          rows="5"
+          spellcheck="false"
+          class="debug-snippet"
+        ></textarea>
+        <p class="debug-foot">
+          Wheel = time · <kbd>R</kbd> = save snapshot to localStorage (also listed above when present)
+        </p>
+      </div>
+    </div>
     <script src="https://cdn.jsdelivr.net/npm/p5@1.11.3/lib/p5.min.js"></script>
     <script src="./src/config.js"></script>
     <script src="./src/sketch.js"></script>

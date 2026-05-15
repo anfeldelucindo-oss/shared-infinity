@@ -3,6 +3,7 @@ const DEBUG_YEARS = 1000;
 const DEBUG_RANGE_SECONDS = DEBUG_YEARS * 365 * 24 * 60 * 60;
 
 const LS_KEY_RECORDED_DESTINATION = "shared-infinity-recorded-destination-v1";
+const LS_KEY_JOURNEY_WALL_START = "mandelbrot-journey-wall-start-v1";
 
 let debugMode = false;
 let debugStartElapsedSeconds = 0;
@@ -16,6 +17,12 @@ let prevSpan = NaN;
 /** Last payload written when debug scrub reaches the end (for overlay + localStorage). */
 let recordedDestinationSnapshot = null;
 
+let journeyWallStartMs = 0;
+let journeyPostEnd = false;
+let journeyEndWallMs = 0;
+/** Wall seconds from journeyWallStartMs to arrival (set when t first reaches 1). */
+let journeyArrivalElapsedSec = 0;
+
 function setup() {
   pixelDensity(1);
 
@@ -24,19 +31,105 @@ function setup() {
   createCanvas(side, side);
   noSmooth();
 
+  journeyPostEnd = false;
+  journeyArrivalElapsedSec = 0;
+  if (typeof JOURNEY !== "undefined" && JOURNEY.enabled) {
+    if (JOURNEY.useRealWorldTimeline) {
+      let startMs;
+      if (JOURNEY.wallStartIso && String(JOURNEY.wallStartIso).trim()) {
+        const parsed = Date.parse(String(JOURNEY.wallStartIso).trim());
+        startMs = Number.isFinite(parsed) ? parsed : Date.now();
+      } else {
+        try {
+          const raw = localStorage.getItem(LS_KEY_JOURNEY_WALL_START);
+          if (raw != null) {
+            const n = Number(raw);
+            startMs = Number.isFinite(n) ? n : Date.now();
+          } else {
+            startMs = Date.now();
+            localStorage.setItem(LS_KEY_JOURNEY_WALL_START, String(startMs));
+          }
+        } catch (e) {
+          startMs = Date.now();
+        }
+      }
+      journeyWallStartMs = startMs;
+    } else {
+      journeyWallStartMs = Date.now();
+    }
+
+    if (recordedDestinationComplete()) {
+      const d = getJourneyDestination();
+      viewCenter.re = d.re;
+      viewCenter.im = d.im;
+    } else {
+      viewCenter.re = JOURNEY.origin.re;
+      viewCenter.im = JOURNEY.origin.im;
+    }
+  }
+
   recordedDestinationSnapshot = loadRecordedDestinationFromStorage();
+
+  const snippetTa = document.getElementById("debug-overlay-snippet");
+  if (snippetTa) {
+    snippetTa.addEventListener("focus", () => snippetTa.select());
+  }
 }
 
 function draw() {
   loadPixels();
 
-  // Global-clock elapsed time (or simulated time in debug mode).
+  const now = Date.now();
+  const journeyActive =
+    typeof JOURNEY !== "undefined" && JOURNEY.enabled && !debugMode;
+  const journeyDurMs =
+    journeyActive && typeof JOURNEY !== "undefined"
+      ? JOURNEY.useRealWorldTimeline
+        ? Math.max(JOURNEY.wallArrivalYears ?? 100, 1e-12) * 365.25 * 86400 * 1000
+        : Math.max(JOURNEY.durationSec ?? 120, 1e-6) * 1000
+      : 1;
+  const journeyTravelT = journeyActive
+    ? constrain((now - journeyWallStartMs) / journeyDurMs, 0, 1)
+    : 1;
+  if (journeyActive && journeyTravelT >= 1 && !journeyPostEnd) {
+    journeyEndWallMs = now;
+    journeyPostEnd = true;
+    journeyArrivalElapsedSec = (journeyEndWallMs - journeyWallStartMs) / 1000;
+    const dest = getJourneyDestination();
+    viewCenter.re = dest.re;
+    viewCenter.im = dest.im;
+  }
+
+  const journeyInMotion = journeyActive && journeyTravelT < 1;
+
+  // Global-clock elapsed time (or scripted journey / debug).
   const elapsedSeconds = getElapsedSeconds();
   const elapsedDays = elapsedSeconds / 86400;
 
-  // Safer zoom envelope: exponential + floor clamp.
-  const rawSpan = INITIAL_SPAN * Math.exp(-ZOOM_RATE_PER_DAY * elapsedDays);
-  const span = Math.max(rawSpan, adaptiveMinSpan);
+  let rawSpan;
+  if (journeyInMotion) {
+    const e = easeInOutCubic(journeyTravelT);
+    const dest = getJourneyDestination();
+    rawSpan = Math.exp(
+      lerp(Math.log(JOURNEY.originSpan), Math.log(dest.span), e)
+    );
+    if (recordedDestinationComplete()) {
+      viewCenter.re = dest.re;
+      viewCenter.im = dest.im;
+    } else {
+      viewCenter.re = lerp(JOURNEY.origin.re, dest.re, e);
+      viewCenter.im = lerp(JOURNEY.origin.im, dest.im, e);
+    }
+  } else if (journeyActive && journeyPostEnd) {
+    const dest = getJourneyDestination();
+    const u = Math.max(0, elapsedSeconds - journeyArrivalElapsedSec);
+    rawSpan =
+      dest.span * Math.exp(-ZOOM_RATE_PER_DAY * (u / 86400));
+  } else {
+    rawSpan = INITIAL_SPAN * Math.exp(-ZOOM_RATE_PER_DAY * elapsedDays);
+  }
+
+  const span = debugMode ? rawSpan : Math.max(rawSpan, adaptiveMinSpan);
 
   if (
     debugMode &&
@@ -75,7 +168,7 @@ function draw() {
   let boundarySumIm = 0;
   let boundarySumW = 0;
 
-  const aimEnabled = BOUNDARY_AIM.enabled && !debugMode;
+  const aimEnabled = BOUNDARY_AIM.enabled && !debugMode && !journeyInMotion;
 
   for (let y = 0; y < height; y++) {
     const cIm = map(y, 0, height, maxIm, minIm);
@@ -171,7 +264,9 @@ function draw() {
   if (sampleCount > 0) {
     const escapeRatio = escapedCount / sampleCount;
     lastEscapeRatio = escapeRatio;
-    updateAdaptiveZoom(escapeRatio, span);
+    if (!journeyInMotion && !debugMode) {
+      updateAdaptiveZoom(escapeRatio, span);
+    }
 
     let zoomStepScale = 0;
     if (Number.isFinite(prevSpan) && prevSpan > 0) {
@@ -222,7 +317,9 @@ function draw() {
   updatePixels();
 
   if (debugMode) {
-    drawDebugOverlay(elapsedSeconds, span);
+    syncDebugHtmlOverlay(span);
+  } else {
+    hideDebugHtmlOverlay();
   }
 }
 
@@ -301,17 +398,56 @@ function deterministicBoundaryTarget(
   return fallbackBoundaryFromProbes(viewCenter, span, maxIter);
 }
 
+function recordedDestinationComplete() {
+  const r = RECORDED_DESTINATION;
+  if (!r) return false;
+  return (
+    typeof r.re === "number" &&
+    Number.isFinite(r.re) &&
+    typeof r.im === "number" &&
+    Number.isFinite(r.im) &&
+    typeof r.span === "number" &&
+    Number.isFinite(r.span) &&
+    r.span > 0
+  );
+}
+
+/** End of JOURNEY: recorded framing if set, otherwise CENTER + JOURNEY.targetSpan. */
+function getJourneyDestination() {
+  if (recordedDestinationComplete()) {
+    return {
+      re: RECORDED_DESTINATION.re,
+      im: RECORDED_DESTINATION.im,
+      span: RECORDED_DESTINATION.span,
+    };
+  }
+  const fallbackSpan =
+    typeof JOURNEY !== "undefined" && typeof JOURNEY.targetSpan === "number"
+      ? JOURNEY.targetSpan
+      : 0.00035;
+  return { re: CENTER.re, im: CENTER.im, span: fallbackSpan };
+}
+
+/** Drift clamp anchor: recorded destination when present, else CENTER. */
+function getAnchorCenter() {
+  if (recordedDestinationComplete()) {
+    return { re: RECORDED_DESTINATION.re, im: RECORDED_DESTINATION.im };
+  }
+  return { re: CENTER.re, im: CENTER.im };
+}
+
 function clampViewCenterDrift(span) {
+  const anchor = getAnchorCenter();
   const maxD = BOUNDARY_AIM.maxDriftSpanMultiple * span;
-  let dx = viewCenter.re - CENTER.re;
-  let dy = viewCenter.im - CENTER.im;
+  let dx = viewCenter.re - anchor.re;
+  let dy = viewCenter.im - anchor.im;
   const d = Math.hypot(dx, dy);
   if (d > maxD && d > 0) {
     const s = maxD / d;
     dx *= s;
     dy *= s;
-    viewCenter.re = CENTER.re + dx;
-    viewCenter.im = CENTER.im + dy;
+    viewCenter.re = anchor.re + dx;
+    viewCenter.im = anchor.im + dy;
   }
 }
 
@@ -424,6 +560,7 @@ function mouseWheel(event) {
 function keyPressed() {
   if (key === "d" || key === "D") {
     debugMode = !debugMode;
+    adaptiveMinSpan = MIN_SPAN;
     if (debugMode) {
       debugStartElapsedSeconds = Math.max(0, (Date.now() - GLOBAL_EPOCH_MS) / 1000);
       debugScrollOffsetSeconds = 0;
@@ -434,7 +571,7 @@ function keyPressed() {
   } else if (debugMode && (key === "r" || key === "R")) {
     const es = getElapsedSeconds();
     const rawSpan = INITIAL_SPAN * Math.exp(-(ZOOM_RATE_PER_DAY * es) / 86400);
-    const s = Math.max(rawSpan, adaptiveMinSpan);
+    const s = rawSpan;
     persistRecordedDestination(viewCenter.re, viewCenter.im, s, debugScrollOffsetSeconds);
   }
 }
@@ -443,7 +580,21 @@ function getElapsedSeconds() {
   if (debugMode) {
     return debugStartElapsedSeconds + debugScrollOffsetSeconds;
   }
-  return Math.max(0, (Date.now() - GLOBAL_EPOCH_MS) / 1000);
+  if (typeof JOURNEY !== "undefined" && JOURNEY.enabled) {
+    if (!journeyPostEnd) {
+      return Math.max(0, (Date.now() - journeyWallStartMs) / 1000);
+    }
+    return (
+      journeyArrivalElapsedSec +
+      (Math.max(0, Date.now() - journeyEndWallMs) / 1000) * TIME_SPEED
+    );
+  }
+  const realSec = Math.max(0, (Date.now() - GLOBAL_EPOCH_MS) / 1000);
+  return realSec * TIME_SPEED;
+}
+
+function easeInOutCubic(t) {
+  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
 }
 
 function updateAdaptiveZoom(escapeRatio, currentSpan) {
@@ -467,35 +618,55 @@ function updateAdaptiveZoom(escapeRatio, currentSpan) {
   }
 }
 
-function drawDebugOverlay(elapsedSeconds, span) {
-  noStroke();
-  fill(8, 12, 24, 180);
-  rect(10, 10, 540, 218, 8);
+function hideDebugHtmlOverlay() {
+  const root = document.getElementById("debug-overlay");
+  if (!root) return;
+  root.classList.add("hidden");
+  root.setAttribute("aria-hidden", "true");
+}
 
-  fill(235);
-  textSize(14);
-  text(`DEBUG: ON (D off) — wheel on canvas = time; zoom pivots under cursor`, 20, 31);
-  text(
-    `Sim offset: ${(debugScrollOffsetSeconds / 86400).toFixed(1)} d / ${DEBUG_YEARS * 365} d max`,
-    20,
-    50
-  );
-  text(`View re: ${viewCenter.re.toFixed(12)}`, 20, 69);
-  text(`View im: ${viewCenter.im.toFixed(12)} | Span: ${span.toExponential(3)}`, 20, 88);
-  text(`Escape ratio: ${lastEscapeRatio.toFixed(3)}`, 20, 107);
+function formatRecordedDestinationSnippet(re, im, spanVal) {
+  return `re: ${re},\nim: ${im},\nspan: ${spanVal},`;
+}
 
-  textSize(12);
-  fill(200, 220, 255);
-  text("R = record now | at max sim time, auto-saves to localStorage", 20, 128);
-  text("Paste into RECORDED_DESTINATION in config.js:", 20, 146);
+function syncDebugHtmlOverlay(span) {
+  const root = document.getElementById("debug-overlay");
+  const statusEl = document.getElementById("debug-status");
+  const ta = document.getElementById("debug-overlay-snippet");
+  if (!root || !statusEl || !ta) return;
+
+  root.classList.remove("hidden");
+  root.setAttribute("aria-hidden", "false");
+
   const rec = recordedDestinationSnapshot;
+  const liveSnippet = formatRecordedDestinationSnippet(
+    viewCenter.re,
+    viewCenter.im,
+    span
+  );
+
+  const statusLines = [
+    "Wheel on canvas = simulated time · zoom pivots under cursor",
+    `Sim offset: ${(debugScrollOffsetSeconds / 86400).toFixed(1)} d / ${DEBUG_YEARS * 365} d max`,
+    `View re: ${viewCenter.re.toFixed(12)}`,
+    `View im: ${viewCenter.im.toFixed(12)}`,
+    `Span: ${span.toExponential(3)}`,
+    `Escape ratio: ${lastEscapeRatio.toFixed(3)} (diagnostic only)`,
+    "",
+    "Copy box = live framing (updates every frame while you scroll / move the cursor).",
+  ];
   if (rec) {
-    fill(180, 255, 200);
-    text(`re: ${rec.re},`, 20, 164);
-    text(`im: ${rec.im},`, 20, 180);
-    text(`span: ${rec.span}`, 20, 196);
-  } else {
-    fill(160, 170, 190);
-    text("(no snapshot yet)", 20, 164);
+    statusLines.push(
+      "",
+      "Last saved snapshot (R or localStorage), for reference only:",
+      `  re: ${rec.re},`,
+      `  im: ${rec.im},`,
+      `  span: ${rec.span}`
+    );
+  }
+  statusEl.textContent = statusLines.join("\n");
+
+  if (ta.value !== liveSnippet) {
+    ta.value = liveSnippet;
   }
 }
